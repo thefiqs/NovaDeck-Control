@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import configparser
+import json
 import os
 import shutil
 import signal
@@ -16,7 +17,7 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 BUS_NAME = "org.novadeck.Power"
 OBJECT_PATH = "/org/novadeck/Power"
 IFACE = "org.novadeck.Power1"
-PROFILES = ["eco", "balanced", "performance"]
+PROFILES = ["eco", "balanced", "performance", "manual"]
 STATE_FILE = Path("/var/lib/novadeck/powerd.state")
 FACTORY_CONFIG_FILE = Path("/usr/share/novadeck/power-profiles.conf")
 CONFIG_FILE = Path("/etc/novadeck/power-profiles.conf")
@@ -94,11 +95,16 @@ PPD_NAMES = (
         "org.freedesktop.UPower.PowerProfiles",
     ),
 )
-# Our profile ids <-> PPD's. PPD has exactly these three and so do we, which is why this is a
-# plain mapping and not a policy. Note these are ids, NOT the UI labels ("Eco") that the
-# org.novadeck.Power1 Profile property speaks — do not route one through the other.
+# PPD has exactly three standard profiles. Our Manual profile deliberately maps to PPD's
+# balanced mode: it has the same CPU/GPU policy as Balanced, while its fan curve is user-owned.
+# Note these are ids, NOT the UI labels ("Eco") that the org.novadeck.Power1 Profile property
+# speaks — do not route one through the other.
 PPD_PROFILES = {"eco": "power-saver", "balanced": "balanced", "performance": "performance"}
 PPD_PROFILE_IDS = {ppd: ours for ours, ppd in PPD_PROFILES.items()}
+
+
+def ppd_profile_for(profile):
+    return PPD_PROFILES.get(profile, PPD_PROFILES["balanced"])
 
 
 def normalize_profile(profile):
@@ -126,6 +132,7 @@ XML = f"""
     <property name="AvailableCpuSchedulers" type="as" access="read"/>
     <property name="CpuScheduler" type="s" access="readwrite"/>
     <property name="FanMode" type="s" access="read"/>
+    <property name="ManualProfile" type="s" access="readwrite"/>
     <property name="FanPwm" type="u" access="read"/>
     <property name="FanRpm" type="u" access="read"/>
     <property name="Temperature" type="u" access="read"/>
@@ -282,6 +289,7 @@ class NovadeckPower:
         self.gpu_level = "auto"
         self.manual_gpu_clock = 0
         self.cpu_scheduler = DEFAULT_CPU_SCHEDULER
+        self.manual_profile = {}
         self.smoothed_temp = 0.0
         self.last_pwm = 0
         self.suspended = False
@@ -292,6 +300,7 @@ class NovadeckPower:
         self.profile = self.default_profile
         self.discover()
         self.apply_underclock_refs()
+        self.manual_profile = self.manual_profile_defaults()
         self.load_state()
         if self.fan_pwm:
             current = read_text(self.fan_pwm)
@@ -508,6 +517,11 @@ class NovadeckPower:
                 self.manual_gpu_clock = int(value)
             elif key == "cpu_scheduler" and value in CPU_SCHEDULERS:
                 self.cpu_scheduler = value
+            elif key == "manual_profile":
+                try:
+                    self.manual_profile = self.validate_manual_profile(json.loads(value))
+                except (ValueError, json.JSONDecodeError):
+                    pass
 
     def save_state(self):
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -516,6 +530,7 @@ class NovadeckPower:
             f"gpu_level={self.gpu_level}\n"
             f"manual_gpu_clock={self.manual_gpu_clock}\n"
             f"cpu_scheduler={self.cpu_scheduler}\n"
+            f"manual_profile={json.dumps(self.manual_profile, separators=(',', ':'))}\n"
         )
 
     def available_cpu_schedulers(self):
@@ -649,6 +664,9 @@ class NovadeckPower:
             write_text(path / "scaling_governor", "ondemand")
 
     def apply_profile(self):
+        if self.profile == "manual":
+            self.apply_manual_profile()
+            return
         settings = self.profile_settings()
         for policy in self.cpu_policies:
             freqs = self.cpu_available_freqs(policy)
@@ -814,8 +832,117 @@ class NovadeckPower:
             pwm = round(pwm / quantum) * quantum
         return clamp(int(pwm), self.fan_config["min_pwm"], self.fan_config["max_pwm"])
 
+    def validate_manual_fan_curve(self, curve):
+        if not 2 <= len(curve) <= 16:
+            raise ValueError("manual fan curve must have 2-16 points")
+        previous_temp = -1
+        normalised = []
+        for temp, pwm in curve:
+            temp, pwm = int(temp), int(pwm)
+            if not 0 <= temp <= 120 or not 0 <= pwm <= 255 or temp <= previous_temp:
+                raise ValueError("invalid manual fan curve")
+            normalised.append((temp, pwm))
+            previous_temp = temp
+        return normalised
+
+    def manual_profile_defaults(self):
+        settings = self.profile_config["manual"]
+        cpu_min, cpu_max = {}, {}
+        for policy in self.cpu_policies:
+            freqs = self.cpu_available_freqs(policy)
+            if not freqs:
+                continue
+            policy_id = self.policy_id(policy)
+            cpu_min[str(policy_id)] = freqs[0]
+            cpu_max[str(policy_id)] = self.choose_at_most(
+                freqs, self.cpu_max_target(settings, policy_id, freqs)
+            )
+        gpu_freqs = self.gpu_freqs()
+        gpu_max = self.choose_at_most(gpu_freqs, int(gpu_freqs[-1] * settings["gpu_max"])) if gpu_freqs else 0
+        gpu_min_target = int(gpu_freqs[-1] * settings["gpu_min"]) if gpu_freqs else 0
+        gpu_min = self.choose_at_least(gpu_freqs, gpu_min_target) if gpu_min_target else (gpu_freqs[0] if gpu_freqs else 0)
+        curve = settings["fan_curve"]
+        if isinstance(curve, str):
+            curve = self.fan_curves[curve]
+        return {
+            "cpu_governor": settings["cpu_governor"],
+            "cpu_min": cpu_min,
+            "cpu_max": cpu_max,
+            "gpu_governor": "simple_ondemand",
+            "gpu_min": min(gpu_min, gpu_max) if gpu_max else 0,
+            "gpu_max": gpu_max,
+            "cpu_scheduler": self.cpu_scheduler,
+            "fan_curve": [list(point) for point in sorted(curve)],
+        }
+
+    def validate_manual_profile(self, profile):
+        if not isinstance(profile, dict):
+            raise ValueError("manual profile must be an object")
+        result = self.manual_profile_defaults()
+        for key in ("cpu_governor", "gpu_governor", "cpu_scheduler"):
+            if key in profile:
+                result[key] = profile[key]
+        if result["cpu_governor"] not in self.available_cpu_governors():
+            raise ValueError("unsupported CPU governor")
+        if result["cpu_scheduler"] not in self.available_cpu_schedulers():
+            raise ValueError("unsupported CPU scheduler")
+        if result["gpu_governor"] not in self.available_gpu_governors():
+            raise ValueError("unsupported GPU governor")
+        for key in ("cpu_min", "cpu_max"):
+            if key in profile:
+                if not isinstance(profile[key], dict):
+                    raise ValueError(f"{key} must be an object")
+                result[key].update({str(policy): int(freq) for policy, freq in profile[key].items()})
+        for policy in self.cpu_policies:
+            policy_id = str(self.policy_id(policy))
+            freqs = self.cpu_available_freqs(policy)
+            if not freqs:
+                continue
+            if result["cpu_min"].get(policy_id) not in freqs or result["cpu_max"].get(policy_id) not in freqs:
+                raise ValueError(f"invalid CPU frequency for policy {policy_id}")
+            if result["cpu_min"][policy_id] > result["cpu_max"][policy_id]:
+                raise ValueError(f"CPU minimum exceeds maximum for policy {policy_id}")
+        for key in ("gpu_min", "gpu_max"):
+            if key in profile:
+                result[key] = int(profile[key])
+        freqs = self.gpu_freqs()
+        if freqs and (result["gpu_min"] not in freqs or result["gpu_max"] not in freqs or result["gpu_min"] > result["gpu_max"]):
+            raise ValueError("invalid GPU frequency range")
+        if "fan_curve" in profile:
+            result["fan_curve"] = [list(point) for point in self.validate_manual_fan_curve(profile["fan_curve"])]
+        return result
+
+    def available_cpu_governors(self):
+        governors = None
+        for policy in self.cpu_policies:
+            values = set(read_text(policy / "scaling_available_governors").split())
+            governors = values if governors is None else governors & values
+        return sorted(governors or [])
+
+    def available_gpu_governors(self):
+        return read_text(self.gpu / "available_governors").split() if self.gpu else []
+
+    def apply_manual_profile(self):
+        settings = self.manual_profile
+        for policy in self.cpu_policies:
+            policy_id = str(self.policy_id(policy))
+            freqs = self.cpu_available_freqs(policy)
+            if not freqs or policy_id not in settings["cpu_min"] or policy_id not in settings["cpu_max"]:
+                continue
+            self.write_governor(policy, settings["cpu_governor"])
+            write_text(policy / "scaling_min_freq", freqs[0])
+            write_text(policy / "scaling_max_freq", settings["cpu_max"][policy_id])
+            write_text(policy / "scaling_min_freq", settings["cpu_min"][policy_id])
+        if self.gpu and settings["gpu_max"]:
+            freqs = self.gpu_freqs()
+            write_text(self.gpu / "min_freq", freqs[0])
+            write_text(self.gpu / "governor", settings["gpu_governor"])
+            write_text(self.gpu / "max_freq", settings["gpu_max"])
+            write_text(self.gpu / "min_freq", settings["gpu_min"])
+        self.set_cpu_scheduler(settings["cpu_scheduler"])
+
     def target_pwm(self, temp):
-        curve = self.profile_settings()["fan_curve"]
+        curve = self.manual_profile["fan_curve"] if self.profile == "manual" else self.profile_settings()["fan_curve"]
         if isinstance(curve, str):
             curve = self.fan_curves[curve]
         curve = sorted(curve)
@@ -926,6 +1053,8 @@ class NovadeckPower:
             return GLib.Variant("s", self.cpu_scheduler)
         if prop == "FanMode":
             return GLib.Variant("s", "managed" if self.fan_pwm else "unavailable")
+        if prop == "ManualProfile":
+            return GLib.Variant("s", json.dumps(self.manual_profile, separators=(",", ":")))
         if prop == "FanPwm":
             return GLib.Variant("u", self.last_pwm)
         if prop == "FanRpm":
@@ -942,7 +1071,12 @@ class NovadeckPower:
             raise ValueError(profile)
         self.profile = profile
         self.apply_profile()
-        return {"Profile": GLib.Variant("s", self.label_for(self.profile))}
+        self.smoothed_temp = 0.0
+        self.fan_tick()
+        return {
+            "Profile": GLib.Variant("s", self.label_for(self.profile)),
+            "FanPwm": GLib.Variant("u", self.last_pwm),
+        }
 
     def set_property(self, prop, value):
         changed = {}
@@ -975,6 +1109,14 @@ class NovadeckPower:
         elif prop == "CpuScheduler":
             self.set_cpu_scheduler(value.get_string())
             changed["CpuScheduler"] = GLib.Variant("s", self.cpu_scheduler)
+        elif prop == "ManualProfile":
+            self.manual_profile = self.validate_manual_profile(json.loads(value.get_string()))
+            if self.profile == "manual":
+                self.apply_profile()
+                self.smoothed_temp = 0.0
+                self.fan_tick()
+                changed["FanPwm"] = GLib.Variant("u", self.last_pwm)
+            changed["ManualProfile"] = self.get_property("ManualProfile")
         else:
             raise KeyError(prop)
         self.save_state()
@@ -1002,6 +1144,7 @@ class NovadeckPower:
             "sched_ext_state": GLib.Variant("s", read_text(SCX_SYSFS / "state")),
             "fan_mode": self.get_property("FanMode"),
             "fan_pwm": self.get_property("FanPwm"),
+            "manual_profile": self.get_property("ManualProfile"),
             "fan_rpm": self.get_property("FanRpm"),
             "temperature": self.get_property("Temperature"),
             "suspended": GLib.Variant("b", self.suspended),
@@ -1019,7 +1162,7 @@ class NovadeckPower:
     def emit_ppd_profile(self):
         # lavd polls, so this is not what makes the coupling work — but real PPD emits it and
         # glib's GPowerProfileMonitor subscribes to it rather than polling.
-        changed = {"ActiveProfile": GLib.Variant("s", PPD_PROFILES[self.profile])}
+        changed = {"ActiveProfile": GLib.Variant("s", ppd_profile_for(self.profile))}
         for _bus_name, path, iface in PPD_NAMES:
             self.emit_properties(changed, path=path, iface=iface)
 
@@ -1074,7 +1217,7 @@ class NovadeckPower:
 
     def ppd_get_property(self, _conn, _sender, _path, _iface, prop):
         if prop == "ActiveProfile":
-            return GLib.Variant("s", PPD_PROFILES[self.profile])
+            return GLib.Variant("s", ppd_profile_for(self.profile))
         if prop == "Profiles":
             return GLib.Variant(
                 "aa{sv}",
@@ -1083,7 +1226,7 @@ class NovadeckPower:
                         "Profile": GLib.Variant("s", PPD_PROFILES[profile]),
                         "Driver": GLib.Variant("s", "novadeck-powerd"),
                     }
-                    for profile in PROFILES
+                    for profile in PPD_PROFILES
                 ],
             )
         if prop == "PerformanceDegraded":

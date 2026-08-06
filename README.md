@@ -1,3 +1,17 @@
+### NovaDeck-Control branch
+
+This branch adds the OS-side foundation for an advanced **Manual** power profile. It begins with
+the same defaults as Balanced, then lets a privileged control client configure and save:
+
+- **CPU:** governor plus minimum and maximum frequencies per policy.
+- **GPU:** governor plus minimum and maximum frequencies.
+- **CPU task scheduler:** standard EEVDF or `scx_lavd` when available.
+- **Fan:** a custom temperature-to-PWM curve, while `novadeck-powerd` remains the sole fan owner.
+
+The separate NovaDeck-Control Decky plugin will provide the Quick Access UI and per-game profile
+switching. This OS change supplies its safe, persistent D-Bus interface; it does not add a UI by
+itself.
+
 # novadeck
 
 **A Steam Deck–style gaming OS for Qualcomm Snapdragon handhelds.**
